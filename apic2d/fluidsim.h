@@ -24,6 +24,7 @@
 
 #include "array2.h"
 #include "math_defs.h"
+#include "ipic.h"
 #include "sparse_matrix.h"
 #include "pcg_solver.h"
 
@@ -62,11 +63,13 @@ class FluidSim {
     IT_APIC,
     IT_AFLIP,
     IT_ASFLIP,
+    IT_IPIC,
 
     IT_COUNT
   };
 
   enum VELOCITY_ORDER {
+    VO_DEFAULT = -1,
     VO_EULER,
     VO_RA2,
     VO_RK3,
@@ -129,7 +132,9 @@ class FluidSim {
   scalar compute_cfl() const;
 
   /*! Runtime configuration (typically wired up from command-line arguments) */
-  void set_integration_scheme(INTEGRATOR_TYPE scheme) { integration_scheme_ = scheme; }
+  void set_integration_scheme(INTEGRATOR_TYPE scheme);
+  void set_ipic_hessian(bool enabled) { ipic_hessian_ = enabled; }
+  void set_ipic_loose(bool enabled) { ipic_loose_ = enabled; }
   void set_velocity_order(VELOCITY_ORDER order) { velocity_order_ = order; }
   void set_interpolation_order(INTERPOLATION_ORDER order) { interpolation_order_ = order; }
   void set_pressure_warm_start(bool enabled) { pressure_warm_start_ = enabled; }
@@ -244,7 +249,7 @@ class FluidSim {
   void particle_boundary_collision(scalar dt);
 
   // fluid velocity operations
-  void add_force(scalar dt);
+  void add_force(scalar dt, bool consume_brush = true);
 
   void compute_weights();
   void solve_pressure(scalar dt);
@@ -254,6 +259,17 @@ class FluidSim {
 
  private:
   friend struct PressureProjectionTest;
+
+  void advance_pic(scalar dt);
+  void advance_ipic(scalar dt);
+  enum class Projection { Initial, Predictor, Final };
+  void project_particles(scalar dt, Projection stage);
+  bool at_free_surface(const Vector2s& position) const;
+
+  bool ipic_ready_ = false;
+  bool ipic_hessian_ = true;
+  bool ipic_loose_ = false;
+  std::vector<ipic::Source> ipic_sources_;
 
   /*! Boundaries */
   std::unique_ptr<Boundary> root_boundary_;
@@ -305,7 +321,7 @@ class FluidSim {
 
   /*! Runtime-selectable schemes (defaults preserve the previous hard-coded values) */
   INTEGRATOR_TYPE integration_scheme_ = IT_APIC;
-  VELOCITY_ORDER velocity_order_ = VO_EULER;
+  VELOCITY_ORDER velocity_order_ = VO_DEFAULT;  // Use the integrator default until explicitly set.
   INTERPOLATION_ORDER interpolation_order_ = IO_LINEAR;
   bool pressure_warm_start_ = true;
 

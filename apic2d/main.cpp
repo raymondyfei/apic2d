@@ -13,6 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
+
 #include <cfloat>
 #include <chrono>
 #include <cstdio>
@@ -40,9 +44,22 @@ scalar step_limit = 0.01;
 
 FluidSim sim;
 
+#ifdef __EMSCRIPTEN__
+extern "C" EMSCRIPTEN_KEEPALIVE void apic2d_set_options(int scheme, int order) {
+  if (scheme < 0 || scheme >= FluidSim::IT_COUNT || order < FluidSim::VO_DEFAULT || order >= FluidSim::VO_COUNT) return;
+  sim.set_integration_scheme(static_cast<FluidSim::INTEGRATOR_TYPE>(scheme));
+  sim.set_velocity_order(static_cast<FluidSim::VELOCITY_ORDER>(order));
+}
+#endif
+
 // Gluvi stuff
 //-------------
+#ifdef __EMSCRIPTEN__
+// Fit the unit-square simulation below the web controls.
+Gluvi::PanZoom2D cam(-0.01f, -0.01f, 1.02f);
+#else
 Gluvi::PanZoom2D cam(0.0, 0.0, 1.2);
+#endif
 void display();
 void timer(int junk);
 
@@ -80,16 +97,20 @@ void DragFunc(int x, int y) {
 
 // Command-line configuration
 FluidSim::INTEGRATOR_TYPE arg_integration_scheme = FluidSim::IT_APIC;
-FluidSim::VELOCITY_ORDER arg_velocity_order = FluidSim::VO_EULER;
+FluidSim::VELOCITY_ORDER arg_velocity_order = FluidSim::VO_DEFAULT;
 FluidSim::INTERPOLATION_ORDER arg_interpolation_order = FluidSim::IO_LINEAR;
+bool arg_ipic_hessian = true;
+bool arg_ipic_loose = false;
 bool arg_enable_timing = false;
 bool arg_pressure_warm_start = true;
 
 void print_usage(const char *exe) {
   std::cout << "Usage: " << exe << " [options]\n"
-            << "  --integrator=<pic|flip|rpic|apic|aflip|asflip>   (default: apic)\n"
-            << "  --velocity-order=<euler|ra2|rk3|rk4>             (default: euler)\n"
+            << "  --integrator=<pic|flip|rpic|apic|aflip|asflip|ipic> (default: apic)\n"
+            << "  --velocity-order=<euler|ra2|rk3|rk4>             (default: rk3 for ipic, euler otherwise)\n"
             << "  --interpolation=<linear|quadratic>              (default: linear)\n"
+            << "  --ipic-no-hessian                               assume a locally constant flow Jacobian\n"
+            << "  --ipic-loose                                    use the less strict IPIC limiter\n"
             << "  --timing                                        enable phase timing and PCG iteration profiling\n"
             << "  --cold-start                                    disable pressure warm-starting\n"
             << "  --help                                          show this message\n";
@@ -107,6 +128,7 @@ bool parse_argument(const std::string &arg) {
     else if (v == "flip") arg_integration_scheme = FluidSim::IT_FLIP;
     else if (v == "rpic") arg_integration_scheme = FluidSim::IT_RPIC;
     else if (v == "apic") arg_integration_scheme = FluidSim::IT_APIC;
+    else if (v == "ipic") arg_integration_scheme = FluidSim::IT_IPIC;
     else if (v == "aflip") arg_integration_scheme = FluidSim::IT_AFLIP;
     else if (v == "asflip") arg_integration_scheme = FluidSim::IT_ASFLIP;
     else { std::cerr << "Unknown integrator '" << v << "'\n"; return false; }
@@ -128,6 +150,14 @@ bool parse_argument(const std::string &arg) {
     else { std::cerr << "Unknown interpolation order '" << v << "'\n"; return false; }
     return true;
   }
+  if (arg == "--ipic-no-hessian") {
+    arg_ipic_hessian = false;
+    return true;
+  }
+  if (arg == "--ipic-loose") {
+    arg_ipic_loose = true;
+    return true;
+  }
   if (arg == "--timing") {
     arg_enable_timing = true;
     return true;
@@ -143,6 +173,9 @@ bool parse_argument(const std::string &arg) {
 //-------------
 int main(int argc, char **argv) {
   // Setup viewer stuff (glutInit strips its own recognized args from argv).
+#ifdef __EMSCRIPTEN__
+  Gluvi::winwidth = Gluvi::winheight;
+#endif
   Gluvi::init("Basic Fluid Solver with Static Variational Boundaries", &argc, argv);
   Gluvi::camera = &cam;
   Gluvi::userDisplayFunc = display;
@@ -165,6 +198,8 @@ int main(int argc, char **argv) {
   // Set up the simulation
   sim.initialize(o0, grid_width, grid_resolution, grid_resolution, 1.0, true, true, true, true, arg_enable_timing);
   sim.set_integration_scheme(arg_integration_scheme);
+  sim.set_ipic_hessian(arg_ipic_hessian);
+  sim.set_ipic_loose(arg_ipic_loose);
   sim.set_velocity_order(arg_velocity_order);
   sim.set_interpolation_order(arg_interpolation_order);
   sim.set_pressure_warm_start(arg_pressure_warm_start);

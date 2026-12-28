@@ -43,6 +43,7 @@
 //   IT_RPIC:   rotational particle-in-cell (RPIC)
 //   IT_APIC:   affine particle-in-cell (APIC)
 //   IT_AFLIP:  affine fluid-implicit-particle (AFLIP)
+//   IT_IPIC:   impulse particle-in-cell (IPIC)
 //   IT_ASFLIP: affine separable fluid-implicit-particle (ASFLIP)
 //
 // Velocity-evaluation order (VELOCITY_ORDER):
@@ -66,8 +67,22 @@ scalar fraction_inside(scalar phi_left, scalar phi_right);
 
 FluidSim::~FluidSim() { delete m_sorter_; }
 
+void FluidSim::set_integration_scheme(INTEGRATOR_TYPE scheme) {
+  if (scheme == integration_scheme_) return;
+  integration_scheme_ = scheme;
+  ipic_ready_ = false;
+  // Keep position and physical velocity across live changes. Drop history
+  // the new scheme cannot use before its first particle-to-grid transfer.
+  for (auto& p : particles_) {
+    p.logJ_ = 0;
+    if (scheme == IT_PIC || scheme == IT_FLIP) p.c_.setZero();
+    if (scheme == IT_RPIC) p.c_ = (0.5f * (p.c_ - p.c_.transpose())).eval();
+  }
+}
+
 void FluidSim::initialize(const Vector2s& origin, scalar width, int ni, int nj, scalar rho, bool draw_grid, bool draw_particles, bool draw_velocities,
                           bool draw_boundaries, bool print_timing) {
+  ipic_ready_ = false;
   rho_ = rho;
   draw_grid_ = draw_grid;
   draw_particles_ = draw_particles;
@@ -103,6 +118,7 @@ void FluidSim::initialize(const Vector2s& origin, scalar width, int ni, int nj, 
           the solid boundary
 */
 void FluidSim::update_boundary() {
+  ipic_ready_ = false;
   parallel_for(0, nj_ + 1, [this](int j) {
     for (int i = 0; i < ni_ + 1; ++i) {
       Vector2s pos(i * dx_, j * dx_);
@@ -173,7 +189,92 @@ void FluidSim::relaxation(scalar dt) {
   \brief  The main fluid simulation step
 */
 void FluidSim::advance(scalar dt) {
-  // Passively advect particles_
+  if (integration_scheme_ == IT_IPIC)
+    advance_ipic(dt);
+  else
+    advance_pic(dt);
+
+  if (print_timing_) {
+    ++timing_step_count_;
+    if (timing_step_count_ >= 100) report_timing();
+  }
+}
+
+// The four cell centers surrounding the particle must all be in liquid.
+// Otherwise derivatives could use extrapolated air velocities (Sec. 4.2).
+bool FluidSim::at_free_surface(const Vector2s& position) const {
+  const Vector2s cell = (position - origin_) / dx_ - Vector2s::Constant(0.5f);
+  const int i = static_cast<int>(std::floor(cell.x()));
+  const int j = static_cast<int>(std::floor(cell.y()));
+  return i < 0 || j < 0 || i + 1 >= ni_ || j + 1 >= nj_ ||
+         liquid_phi_(i, j) >= 0 || liquid_phi_(i + 1, j) >= 0 ||
+         liquid_phi_(i, j + 1) >= 0 || liquid_phi_(i + 1, j + 1) >= 0;
+}
+
+void FluidSim::advance_ipic(scalar dt) {
+  // Bootstrap u_n from the initial particles. Subsequent steps already have
+  // the final projected grid, so avoid a dissipative extra round trip.
+  if (!ipic_ready_) {
+    project_particles(dt, Projection::Initial);
+    ipic_ready_ = true;
+  }
+
+  tick();
+  relaxation(dt);
+  tock("relaxation");
+
+  tick();
+  const int count = static_cast<int>(particles_.size());
+  ipic_sources_.resize(count);
+  parallel_for(0, count, [&](int i) {
+    const Particle& p = particles_[i];
+    auto& s = ipic_sources_[i];
+    s.x = p.x_;
+    s.surface = at_free_surface(s.x);
+    if (s.surface) {
+      s.velocity = p.v_;
+      s.C.setZero();
+    } else {
+      // Reset the impulse gauge to u_n before stretching (Algorithm 1).
+      s.velocity = get_velocity_and_affine_matrix_with_order(s.x, 0, VO_EULER, interpolation_order_, &s.C);
+    }
+  });
+  tock("ipic source");
+
+  // Algorithm 2: only the tracing velocity changes in the corrector.
+  // Both stages start at x_n with the same unstretched impulse.
+  const auto order = velocity_order_ == VO_DEFAULT ? VO_RK3 : velocity_order_;
+  for (const auto stage : {Projection::Predictor, Projection::Final}) {
+    const scalar step = stage == Projection::Predictor ? 0.5f * dt : dt;
+    tick();
+    const auto displacement = [&](const Vector2s& x) -> Vector2s {
+      return step * get_velocity_and_affine_matrix_with_order(x, step, order, interpolation_order_, nullptr);
+    };
+    parallel_for(0, count, [&](int i) {
+      Particle& p = particles_[i];
+      ipic::transport(ipic_sources_[i], dx_, ipic_hessian_, ipic_loose_, displacement, p.x_, p.v_, p.c_);
+    });
+    tock("ipic transport");
+    project_particles(step, stage);
+  }
+
+  // Keep physical velocities for CFL and the next surface FLIP update.
+  // The time-n surface mask must match the transfer that supplied the grid.
+  tick();
+  parallel_for(0, count, [&](int i) {
+    Particle& p = particles_[i];
+    const Vector2s projected = get_velocity_and_affine_matrix_with_order(p.x_, 0, VO_EULER, interpolation_order_, &p.c_);
+    if (ipic_sources_[i].surface) {
+      p.v_ = projected + lagrangian_ratio * (p.v_ - get_saved_velocity_with_order(p.x_, interpolation_order_));
+      p.c_.setZero();
+    } else {
+      p.v_ = projected;
+    }
+  });
+  tock("g2p");
+}
+
+void FluidSim::project_particles(scalar dt, Projection stage) {
   tick();
   m_sorter_->sort(particles_, origin_, dx_);
   tock("sort");
@@ -181,11 +282,12 @@ void FluidSim::advance(scalar dt) {
   tick();
   map_p2g();
   tock("p2g");
-  save_velocity();
-
-  tick();
-  add_force(dt);
-  tock("add force");
+  if (stage != Projection::Initial) {
+    if (stage == Projection::Final) save_velocity();
+    tick();
+    add_force(dt, stage == Projection::Final);
+    tock("add force");
+  }
 
   tick();
   compute_liquid_distance();
@@ -214,7 +316,10 @@ void FluidSim::advance(scalar dt) {
   tick();
   constrain_velocity();
   tock("constrain velocity");
+}
 
+void FluidSim::advance_pic(scalar dt) {
+  project_particles(dt, Projection::Final);
   tick();
   relaxation(dt);
   tock("relaxation");
@@ -263,11 +368,6 @@ void FluidSim::advance(scalar dt) {
     tick();
     particle_boundary_collision(dt);
     tock("particle collision");
-  }
-
-  if (print_timing_) {
-    ++timing_step_count_;
-    if (timing_step_count_ >= 100) report_timing();
   }
 }
 
@@ -318,7 +418,7 @@ void FluidSim::save_velocity() {
   }
 }
 
-void FluidSim::add_force(scalar dt) {
+void FluidSim::add_force(scalar dt, bool consume_brush) {
   // gravity
   for (int j = 0; j < nj_ + 1; ++j) {
     for (int i = 0; i < ni_; ++i) {
@@ -358,7 +458,7 @@ void FluidSim::add_force(scalar dt) {
     }
   }
 
-  velocity_brush_data_.clear();
+  if (consume_brush) velocity_brush_data_.clear();
 }
 
 scalar FluidSim::compute_cfl() const {
@@ -453,7 +553,10 @@ void FluidSim::compute_liquid_distance() {
 /*!
   \brief  Add a tracer particle for visualization
 */
-void FluidSim::add_particle(const Particle& p) { particles_.push_back(p); }
+void FluidSim::add_particle(const Particle& p) {
+  ipic_ready_ = false;
+  particles_.push_back(p);
+}
 
 /*!
   \brief  Particles can still occasionally leave the domain due to truncation
@@ -909,6 +1012,7 @@ scalar FluidSim::solid_distance(const Vector2s& pos, const Boundary& b) const {
 scalar FluidSim::solid_distance(const Vector2s& pos) const { return solid_distance(pos, *root_boundary_); }
 
 void FluidSim::init_random_particles() {
+  ipic_ready_ = false;
   int num_particle = ni_ * nj_;
   for (int i = 0; i < ni_; ++i) {
     for (int j = 0; j < nj_; ++j) {
@@ -1011,12 +1115,13 @@ void FluidSim::map_p2g_quadratic() {
 */
 void FluidSim::map_g2p_flip_general(float dt, const scalar lagrangian_ratio, const scalar lagrangian_symplecticity, const scalar affine_stretching_ratio,
                                     const scalar affine_rotational_ratio) {
+  const auto order = velocity_order_ == VO_DEFAULT ? VO_EULER : velocity_order_;
   bool use_affine = affine_stretching_ratio > 0. || affine_rotational_ratio > 0.;
   parallel_for(0, static_cast<int>(particles_.size()), [&](int i) {
     auto& p = particles_[i];
 
     Matrix2s C = Matrix2s::Zero();
-    Vector2s next_grid_velocity = get_velocity_and_affine_matrix_with_order(p.x_, dt, velocity_order_, interpolation_order_, use_affine ? (&C) : nullptr);
+    Vector2s next_grid_velocity = get_velocity_and_affine_matrix_with_order(p.x_, dt, order, interpolation_order_, use_affine ? (&C) : nullptr);
     Vector2s lagrangian_velocity = p.v_;
     Vector2s original_grid_velocity;
 

@@ -16,7 +16,14 @@ Brackbill, Jeremiah U., and Hans M. Ruppel. "FLIP: A method for adaptively zoned
 
 Fei, Yun (Raymond), et al. "Revisiting Integration in the Material Point Method: A Scheme for Easier Separation and Less Dissipation." ACM Transactions on Graphics (TOG) 40.4 (2021): 109.
 
-It contains multiple integrators that you may switch and compare through changing the `integration_scheme` variable in the code. Its value can be one of the following:
+Sancho, Sergio, Jingwei Tang, Christopher Batty, and Vinicius C. Azevedo.
+[The Impulse Particle-In-Cell Method](https://studios.disneyresearch.com/app/uploads/2024/04/The-Impulse-Particle-In-Cell-Method-Paper.pdf).
+Computer Graphics Forum 43(2), 2024.
+
+Use the **Integration scheme** and **Velocity evaluation order** menus above the
+web canvas to change methods without resetting the water. On desktop, pass
+`--integrator=ipic` or another scheme name in lowercase. APIC is the default.
+
 ```
 IT_PIC: original particle-in-cell (PIC)
 IT_FLIP: original fluid-implicit-particle (FLIP)
@@ -24,15 +31,34 @@ IT_RPIC: rotational particle-in-cell (RPIC)
 IT_APIC: affine particle-in-cell (APIC)
 IT_AFLIP: affine fluid-implicit-particle (AFLIP)
 IT_ASFLIP: affine separable fluid-implicit-particle (ASFLIP)
+IT_IPIC: impulse particle-in-cell (IPIC)
 ```
 
-It also supports using different orders for velocity evaluation, where one may change the `velocity_order` variable in the code. Its value can be one of the following:
-```
-VO_EULER: first order evaluation
-VO_RA2: Ralston's second order evaluation
-VO_RK3: Runge Kutta's 3rd-order method
-VO_RK4: Runge Kutta's 4rd-order method
-```
+The **Auto** velocity order uses RK3 for IPIC and Euler for the other schemes.
+A manual selection persists across scheme changes. Desktop options are
+`--velocity-order=euler`, `ra2`, `rk3`, or `rk4`.
+
+### Impulse Particle-In-Cell
+
+Run `./build/desktop/apic2d/APIC2D --integrator=ipic --timing` or open
+`APIC2D.html?integrator=ipic` after building. This implementation targets the
+paper's 2D liquid method. It keeps the demo's free surface, particle relaxation,
+gravity, velocity brush and pressure solver.
+
+* Algorithm 1 traces each particle and four axis samples with one grid spacing
+  between opposing samples. Four corner samples provide the mixed derivative.
+  The inverse transpose of the flow Jacobian stretches the impulse. Equation 26
+  corrects the affine term using the flow Hessian. Use `--ipic-no-hessian` for
+  the locally constant Jacobian approximation.
+* Equations 27–28 blend back to APIC when the flow map changes area. The
+  default thresholds are 0.99 and 0.998. Use `--ipic-loose` for 0.8 and 0.9.
+  If any of the four surrounding cell centers is in air or outside the grid,
+  the demo uses its existing 97% FLIP blend with zero affine contribution.
+* Algorithm 2 projects a half step, then traces from the original positions
+  and impulses using the midpoint velocity and projects the full step.
+  IPIC needs two pressure solves per step plus an initial projection on entry.
+  The velocity order controls trajectory tracing within each stage.
+  The paper uses linear interpolation, which is the default here.
 
 Dependencies
 --------------------
@@ -59,7 +85,9 @@ cmake --build build/web --parallel
 
 Open `build/web/apic2d/APIC2D.html` to run the demo. The launcher loads
 `APIC2D.js`, which contains the optimized WebAssembly module. To update a site
-that already loads `APIC2D.js`, replace only the JavaScript file.
+that already loads `APIC2D.js`, replace the JavaScript file. Custom launchers can
+enable the live menus by placing two labeled `select` elements with IDs
+`integrator` and `velocity-order` before the script, as in `apic2d/APIC2D.html`.
 
 ### Desktop
 
@@ -193,4 +221,14 @@ c++ -std=c++14 -O3 -DSINGLE_THREADED -Wno-deprecated-declarations -Iinclude/eige
     tests/pressure_projection_test.cpp apic2d/{fluidsim,kernel,sorter,openglutils,gluvi}.cpp \
     -framework OpenGL -framework GLUT -o build/pressure_projection_test
 ./build/pressure_projection_test
+```
+
+The IPIC checks cover shear, curvature, the limiter, surface FLIP, midpoint
+free fall, liquid stability and live scheme changes. On macOS, run
+
+```sh
+c++ -std=c++14 -O3 -DSINGLE_THREADED -Wno-deprecated-declarations -Iinclude/eigen -Iapic2d \
+    tests/ipic_test.cpp apic2d/{fluidsim,kernel,sorter,openglutils,gluvi}.cpp \
+    -framework OpenGL -framework GLUT -o build/ipic_test
+./build/ipic_test
 ```
