@@ -38,17 +38,35 @@ Dependencies
 --------------------
 APIC2D depends on the Eigen libraries (included), TBB (optional but provides the best performance), and GLUT/FreeGLUT for simple visualization. 
 
-For Windows or WASM, CMake should automatically handle the dependencies. For Mac OS X, TBB needs to be installed, which can be done with Homebrew. For Ubuntu Linux, you may use the APT package handling utility to install these dependencies. 
+For Windows or WASM, CMake handles the dependencies. Native macOS and Linux
+builds use TBB by default and fall back to a single thread if it is missing.
+Install TBB with Homebrew or APT to enable parallel simulation.
 
 Compilation
 -----------------
 To compile APIC2D, you'll need CMake or CMake-GUI (https://cmake.org). Additionally, for WASM, please follow the documentation of [Emscripten SDK](https://emscripten.org/docs/getting_started/index.html).
 
-CMake:
-1. make a directory, say, `build`, with `mkdir build`
-2. enter the `build` directory. For Desktop, type `cmake ..` (or `cmake -G Xcode ..` to generate Xcode project files on Mac; for Windows please use `cmake -G <generator> ..` to use the specific generators, or simply type `cmake -G` to list all the available generators). For WASM type `emcmake cmake ..`.
-3. Optionally you can adjust the options with `ccmake .`
-4. type `make` to compile the code. You may use `make -j` to speed up the compilation process.
+### WebAssembly
+
+Run these commands from the project root. If you installed the Emscripten SDK
+outside `$HOME/emsdk`, adjust both paths in the first line.
+
+```sh
+export PATH="$HOME/emsdk/upstream/emscripten:$HOME/emsdk/upstream/bin:$PATH"
+emcmake cmake -S . -B build/web -DCMAKE_BUILD_TYPE=Release
+cmake --build build/web --parallel
+```
+
+Open `build/web/apic2d/APIC2D.html` to run the demo. The launcher loads
+`APIC2D.js`, which contains the optimized WebAssembly module. To update a site
+that already loads `APIC2D.js`, replace only the JavaScript file.
+
+### Desktop
+
+```sh
+cmake -S . -B build/desktop -DCMAKE_BUILD_TYPE=Release
+cmake --build build/desktop --config Release --parallel
+```
 
 CMake-GUI:
 1. open CMake-GUI, enter the correct directory for source code, and build. Then click `Configure`, choose the generator (for Windows, select the installed version of the Microsoft Visual Studio).
@@ -58,7 +76,7 @@ CMake-GUI:
 
 User Interface
 -----------------
-Run `./build/apic2d/APIC2D --timing` to print average phase timings every 100
+Run `./build/desktop/apic2d/APIC2D --timing` to print average phase timings every 100
 simulation steps. The `[pcg iterate]` entry includes total iterations,
 iterations per solve and per step, average milliseconds per iteration, and a
 breakdown of matrix multiplication, preconditioner application, and vector
@@ -116,7 +134,7 @@ Pressure solves warm-start from the previous pressure by default, clearing
 inactive cells and falling back to a zero guess if the initial residual is
 larger than the right-hand-side norm. The convergence tolerance remains
 `1e-4 * max(abs(rhs))`. To compare against zero-initialized solves, run
-`./build/apic2d/APIC2D --timing --cold-start`. Compare iteration counts and
+`./build/desktop/apic2d/APIC2D --timing --cold-start`. Compare iteration counts and
 overall timings, including the new `[pcg initial residual]` phase, which
 accounts for computing and checking the initial guess.
 

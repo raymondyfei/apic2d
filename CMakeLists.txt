@@ -1,10 +1,5 @@
 cmake_minimum_required (VERSION 3.14.0)
 
-if(CMAKE_CXX_COMPILER MATCHES "/em\\+\\+")
-  SET (CMAKE_C_COMPILER_WORKS 1)
-  SET (CMAKE_CXX_COMPILER_WORKS 1)
-endif()
-
 project (APIC2D)
 
 set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install")
@@ -28,7 +23,7 @@ endif (CMAKE_BUILD_TYPE MATCHES Debug)
 if (CMAKE_BUILD_TYPE MATCHES Release)
   add_definitions (-DNDEBUG)
   set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
-  if(CMAKE_CXX_COMPILER MATCHES "/em\\+\\+")
+  if(EMSCRIPTEN)
     set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -flto -fno-rtti -fno-exceptions")
     set (CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -flto")
     add_definitions (-DNO_THROWS)
